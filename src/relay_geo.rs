@@ -8,7 +8,7 @@
 //! Configuration (environment variables, all optional):
 //! - `RELAY_SELECT_MODE`: `rotation` (default, upstream behaviour) | `geo`
 //! - `RELAY_GEO_RELAYS`: `host:port=REGION,...` e.g. `relay-cn.example.com:21117=CN,relay-global.example.com:21117=INTL`
-//! - `RELAY_GEO_CIDRS`: `REGION=cidr,...` e.g. `CN=203.0.113.10/16,INTL=0.0.0.0/0`
+//! - `RELAY_GEO_CIDRS`: `REGION=cidr,...` e.g. `CN=203.0.113.0/24,INTL=0.0.0.0/0`
 //! - `RELAY_GEO_CIDRS_FILE`: path to a CIDR list file (e.g. chnroute.txt), one CIDR per line,
 //!   `#` comments / blank lines skipped, bad lines warned and skipped. Bare lines get region
 //!   `RELAY_GEO_CIDRS_FILE_REGION` (default `CN`); `REGION=cidr` lines are also accepted.
@@ -261,7 +261,7 @@ mod tests {
     use super::*;
 
     const RELAYS: &str = "relay-cn.example.com:21117=CN,relay-global.example.com:21117=INTL";
-    const CIDRS: &str = "CN=203.0.113.10/16,CN=10.0.0.0/8,CN=100.64.0.0/10,INTL=0.0.0.0/0";
+    const CIDRS: &str = "CN=203.0.113.0/24,CN=10.0.0.0/8,CN=100.64.0.0/10,INTL=0.0.0.0/0";
     const CN_RELAY: &str = "relay-cn.example.com:21117";
     const INTL_RELAY: &str = "relay-global.example.com:21117";
 
@@ -306,7 +306,7 @@ mod tests {
     #[test]
     fn unknown_ip_falls_back_to_rotation() {
         // no catch-all: 8.8.8.8 is unclassified
-        let g = RelayGeo::from_parts("geo", RELAYS, "CN=203.0.113.10/16", "").unwrap();
+        let g = RelayGeo::from_parts("geo", RELAYS, "CN=203.0.113.0/24", "").unwrap();
         assert!(g.select(ip("203.0.113.10"), ip("8.8.8.8"), &alive(), 0).is_none());
         assert!(g.select(ip("8.8.8.8"), ip("203.0.113.10"), &alive(), 0).is_none());
         // IPv6 with only IPv4 cidrs is unclassified
@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn longest_prefix_wins_regardless_of_order() {
-        let g = RelayGeo::from_parts("geo", RELAYS, "INTL=0.0.0.0/0,INTL=159.0.0.0/8,CN=203.0.113.10/16", "").unwrap();
+        let g = RelayGeo::from_parts("geo", RELAYS, "INTL=0.0.0.0/0,INTL=159.0.0.0/8,CN=203.0.113.0/24", "").unwrap();
         assert_eq!(g.classify(ip("203.0.113.10")), Some("CN"));
         assert_eq!(g.classify(ip("159.1.1.1")), Some("INTL"));
         assert_eq!(g.classify(ip("4.4.4.4")), Some("INTL"));
@@ -338,9 +338,9 @@ mod tests {
     fn relay_names_normalized() {
         // relay configured without port / different case still matches
         let g = RelayGeo::from_parts("geo", "relay-cn.example.com=CN,relay-global.example.com:21117=intl", CIDRS, "").unwrap();
-        let s = g.select(ip("10.1.1.1"), ip("10.2.2.2"), &["relay-cn.example.com".to_owned(), INTL_RELAY.to_owned()], 0).unwrap();
+        let s = g.select(ip("198.51.100.1"), ip("198.51.100.2"), &["relay-cn.example.com".to_owned(), INTL_RELAY.to_owned()], 0).unwrap();
         assert_eq!(s.relay, "relay-cn.example.com");
-        let s = g.select(ip("10.1.1.1"), ip("9.9.9.9"), &alive(), 0).unwrap();
+        let s = g.select(ip("198.51.100.1"), ip("9.9.9.9"), &alive(), 0).unwrap();
         assert_eq!(s.relay, INTL_RELAY);
     }
 
@@ -364,14 +364,14 @@ mod tests {
         p.to_string_lossy().into_owned()
     }
 
-    const CHNROUTE: &str = "# chnroute test\n\n1.0.1.0/24\n58.14.0.0/16  # sample cn range\n203.0.113.10/16\n   \n# 2001:db8::/32 commented\n240e::/20\n";
+    const CHNROUTE: &str = "# chnroute test\n\n1.0.1.0/24\n58.14.0.0/16  # sample cn range\n203.0.113.0/24\n   \n# 2001:db8::/32 commented\n240e::/20\n";
 
     #[test]
     fn cidrs_file_loads_and_skips_comments() {
         let (v, bad) = parse_cidrs_file(CHNROUTE, "CN");
         assert_eq!(bad, 0);
         let nets: Vec<String> = v.iter().map(|(n, r)| format!("{}={}", r, n)).collect();
-        assert_eq!(nets, vec!["CN=1.0.1.0/24", "CN=58.14.0.0/16", "CN=203.0.113.10/16", "CN=240e::/20"]);
+        assert_eq!(nets, vec!["CN=1.0.1.0/24", "CN=58.14.0.0/16", "CN=203.0.113.0/24", "CN=240e::/20"]);
     }
 
     #[test]
