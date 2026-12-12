@@ -1683,7 +1683,7 @@ mod relay_select_tests {
         RelayGeo::from_parts(
             "geo",
             "relay-cn.example.com:21117=CN,relay-global.example.com:21117=INTL",
-            "CN=203.0.113.10/16,CN=10.0.0.0/8,CN=100.64.0.0/10,INTL=0.0.0.0/0",
+            "CN=203.0.0.0/16,CN=10.0.0.0/8,CN=100.64.0.0/10,INTL=0.0.0.0/0",
             "",
         )
         .unwrap()
@@ -1721,8 +1721,8 @@ mod relay_select_tests {
         let g = geo();
         let c = AtomicUsize::new(0);
         for _ in 0..4 {
-            assert_eq!(pick_relay(&relays(), Some(&g), ip("203.0.113.10"), ip("203.0.113.78"), &c), INTL_RELAY);
-            assert_eq!(pick_relay(&relays(), Some(&g), ip("203.0.113.78"), ip("203.0.113.10"), &c), INTL_RELAY);
+            assert_eq!(pick_relay(&relays(), Some(&g), ip("203.0.113.10"), ip("8.8.8.8"), &c), INTL_RELAY);
+            assert_eq!(pick_relay(&relays(), Some(&g), ip("8.8.8.8"), ip("203.0.113.10"), &c), INTL_RELAY);
         }
     }
 
@@ -1731,7 +1731,7 @@ mod relay_select_tests {
         let g = RelayGeo::from_parts(
             "geo",
             "relay-cn.example.com:21117=CN,relay-global.example.com:21117=INTL",
-            "CN=203.0.113.10/16",
+            "CN=203.0.0.0/16",
             "",
         )
         .unwrap();

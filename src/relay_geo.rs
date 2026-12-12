@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn cn_cn_picks_cn_relay() {
-        let s = geo().select(ip("203.0.113.10"), ip("198.51.100.5"), &alive(), 0).unwrap();
+        let s = geo().select(ip("203.0.113.10"), ip("10.0.0.5"), &alive(), 0).unwrap();
         assert_eq!(s.relay, CN_RELAY);
         assert_eq!((s.region_a.as_str(), s.region_b.as_str()), ("CN", "CN"));
         // independent of rotation counter
@@ -290,10 +290,10 @@ mod tests {
     fn cn_intl_picks_intl_relay_both_directions() {
         let g = geo();
         for rot in 0..5 {
-            let s = g.select(ip("203.0.113.10"), ip("203.0.113.78"), &alive(), rot).unwrap();
+            let s = g.select(ip("203.0.113.10"), ip("8.8.8.8"), &alive(), rot).unwrap();
             assert_eq!(s.relay, INTL_RELAY);
             assert_eq!((s.region_a.as_str(), s.region_b.as_str()), ("CN", "INTL"));
-            let s = g.select(ip("203.0.113.78"), ip("203.0.113.10"), &alive(), rot).unwrap();
+            let s = g.select(ip("8.8.8.8"), ip("203.0.113.10"), &alive(), rot).unwrap();
             assert_eq!(s.relay, INTL_RELAY);
         }
     }
@@ -338,7 +338,7 @@ mod tests {
     fn relay_names_normalized() {
         // relay configured without port / different case still matches
         let g = RelayGeo::from_parts("geo", "relay-cn.example.com=CN,relay-global.example.com:21117=intl", CIDRS, "").unwrap();
-        let s = g.select(ip("198.51.100.1"), ip("198.51.100.2"), &["relay-cn.example.com".to_owned(), INTL_RELAY.to_owned()], 0).unwrap();
+        let s = g.select(ip("10.0.0.1"), ip("10.0.0.2"), &["relay-cn.example.com".to_owned(), INTL_RELAY.to_owned()], 0).unwrap();
         assert_eq!(s.relay, "relay-cn.example.com");
         let s = g.select(ip("198.51.100.1"), ip("9.9.9.9"), &alive(), 0).unwrap();
         assert_eq!(s.relay, INTL_RELAY);
@@ -385,18 +385,17 @@ mod tests {
     #[test]
     fn cidrs_file_merged_with_inline_longest_prefix() {
         let f = tmpfile("merge", CHNROUTE);
-        let g = RelayGeo::from_parts_with_file("geo", RELAYS, "INTL=0.0.0.0/0,INTL=203.0.113.0/24", "INTL", &f, "").unwrap();
-        // file CN /16 beats inline INTL /0
-        assert_eq!(g.classify(ip("203.0.113.10")), Some("CN"));
+        let g = RelayGeo::from_parts_with_file("geo", RELAYS, "INTL=0.0.0.0/0,INTL=58.14.140.0/24", "INTL", &f, "").unwrap();
+        // file CN /24 beats inline INTL /0
         assert_eq!(g.classify(ip("203.0.113.10")), Some("CN"));
         // inline INTL /24 beats file CN /16
-        assert_eq!(g.classify(ip("203.0.113.10")), Some("INTL"));
+        assert_eq!(g.classify(ip("58.14.140.1")), Some("INTL"));
         // not in file -> inline catch-all
-        assert_eq!(g.classify(ip("198.51.100.31")), Some("INTL"));
+        assert_eq!(g.classify(ip("198.51.100.5")), Some("INTL"));
         // IPv6 file entry works; v6 without a v6 catch-all is unclassified
         assert_eq!(g.classify(ip("240e:1::1")), Some("CN"));
         assert_eq!(g.classify(ip("2001:db8::1")), None);
-        let s = g.select(ip("203.0.113.10"), ip("198.51.100.31"), &alive(), 0).unwrap();
+        let s = g.select(ip("203.0.113.10"), ip("198.51.100.5"), &alive(), 0).unwrap();
         assert_eq!(s.relay, INTL_RELAY);
         assert_eq!(g.select(ip("203.0.113.10"), ip("203.0.113.10"), &alive(), 0).unwrap().relay, CN_RELAY);
         std::fs::remove_file(f).ok();
