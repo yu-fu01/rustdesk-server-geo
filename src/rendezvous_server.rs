@@ -1,5 +1,6 @@
 use crate::common::*;
 use crate::peer::*;
+use crate::relay_geo::RelayGeo;
 use hbb_common::bytes::BufMut;
 use hbb_common::{
     allow_err, bail,
@@ -124,6 +125,7 @@ pub struct RendezvousServer {
     tx: Sender,
     relay_servers: Arc<RelayServers>,
     relay_servers0: Arc<RelayServers>,
+    relay_geo: Arc<Option<RelayGeo>>,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
     ws_map: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
@@ -174,6 +176,7 @@ impl RendezvousServer {
             tx: tx.clone(),
             relay_servers: Default::default(),
             relay_servers0: Default::default(),
+            relay_geo: Arc::new(RelayGeo::from_env()),
             rendezvous_servers: Arc::new(rendezvous_servers),
             inner: Arc::new(Inner {
                 serial,
@@ -1118,14 +1121,14 @@ impl RendezvousServer {
         self.relay_servers = self.relay_servers0.clone();
     }
 
-    fn get_relay_server(&self, _pa: IpAddr, _pb: IpAddr) -> String {
-        if self.relay_servers.is_empty() {
-            return "".to_owned();
-        } else if self.relay_servers.len() == 1 {
-            return self.relay_servers[0].clone();
-        }
-        let i = ROTATION_RELAY_SERVER.fetch_add(1, Ordering::SeqCst) % self.relay_servers.len();
-        self.relay_servers[i].clone()
+    fn get_relay_server(&self, pa: IpAddr, pb: IpAddr) -> String {
+        pick_relay(
+            &self.relay_servers,
+            (*self.relay_geo).as_ref(),
+            pa,
+            pb,
+            &ROTATION_RELAY_SERVER,
+        )
     }
 
     async fn check_cmd(&self, cmd: &str) -> String {
@@ -1503,6 +1506,49 @@ impl RendezvousServer {
     }
 }
 
+/// Relay choice for a session between `pa` and `pb`.
+/// `geo == None` is byte-for-byte the upstream rotation behaviour.
+fn pick_relay(
+    relays: &[String],
+    geo: Option<&RelayGeo>,
+    pa: IpAddr,
+    pb: IpAddr,
+    counter: &AtomicUsize,
+) -> String {
+    if relays.is_empty() {
+        return "".to_owned();
+    }
+    let Some(geo) = geo else {
+        if relays.len() == 1 {
+            return relays[0].clone();
+        }
+        let i = counter.fetch_add(1, Ordering::SeqCst) % relays.len();
+        return relays[i].clone();
+    };
+    let rot = counter.fetch_add(1, Ordering::SeqCst);
+    if let Some(sel) = geo.select(pa, pb, relays, rot) {
+        log::info!(
+            "relay-select: pa={}({}) pb={}({}) -> {}",
+            pa,
+            sel.region_a,
+            pb,
+            sel.region_b,
+            sel.relay
+        );
+        return sel.relay;
+    }
+    let relay = relays[rot % relays.len()].clone();
+    log::info!(
+        "relay-select: pa={}({}) pb={}({}) -> {} (fallback rotation)",
+        pa,
+        geo.classify(pa).unwrap_or("?"),
+        pb,
+        geo.classify(pb).unwrap_or("?"),
+        relay
+    );
+    relay
+}
+
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     let mut futs = Vec::new();
     let rs = Arc::new(Mutex::new(Vec::new()));
@@ -1617,5 +1663,90 @@ fn get_symetric_key_from_msg(
             key_array
         }
         Err(e) => panic!("Error while opening the seal key{:?}", e),
+    }
+}
+
+#[cfg(test)]
+mod relay_select_tests {
+    use super::*;
+
+    const CN_RELAY: &str = "relay-cn.example.com:21117";
+    const INTL_RELAY: &str = "relay-global.example.com:21117";
+
+    fn relays() -> Vec<String> {
+        vec![CN_RELAY.to_owned(), INTL_RELAY.to_owned()]
+    }
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+    fn geo() -> RelayGeo {
+        RelayGeo::from_parts(
+            "geo",
+            "relay-cn.example.com:21117=CN,relay-global.example.com:21117=INTL",
+            "CN=203.0.113.10/16,CN=10.0.0.0/8,CN=100.64.0.0/10,INTL=0.0.0.0/0",
+            "",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rotation_mode_unchanged() {
+        let c = AtomicUsize::new(0);
+        let picks: Vec<String> = (0..4)
+            .map(|_| pick_relay(&relays(), None, ip("203.0.113.10"), ip("8.8.8.8"), &c))
+            .collect();
+        assert_eq!(picks, vec![CN_RELAY, INTL_RELAY, CN_RELAY, INTL_RELAY]);
+        assert_eq!(c.load(Ordering::SeqCst), 4);
+        // single relay: returned as-is, counter untouched (upstream semantics)
+        let c = AtomicUsize::new(0);
+        assert_eq!(pick_relay(&[CN_RELAY.to_owned()], None, ip("1.1.1.1"), ip("2.2.2.2"), &c), CN_RELAY);
+        assert_eq!(c.load(Ordering::SeqCst), 0);
+        assert_eq!(pick_relay(&[], None, ip("1.1.1.1"), ip("2.2.2.2"), &c), "");
+        // RELAY_SELECT_MODE unset / rotation => no geo object at all
+        assert!(RelayGeo::from_parts("", "x=CN", "CN=0.0.0.0/0", "").is_none());
+        assert!(RelayGeo::from_parts("rotation", "x=CN", "CN=0.0.0.0/0", "").is_none());
+    }
+
+    #[test]
+    fn geo_cn_cn_to_cn_relay() {
+        let g = geo();
+        let c = AtomicUsize::new(0);
+        for _ in 0..4 {
+            assert_eq!(pick_relay(&relays(), Some(&g), ip("203.0.113.10"), ip("100.64.0.9"), &c), CN_RELAY);
+        }
+    }
+
+    #[test]
+    fn geo_cn_intl_to_intl_relay() {
+        let g = geo();
+        let c = AtomicUsize::new(0);
+        for _ in 0..4 {
+            assert_eq!(pick_relay(&relays(), Some(&g), ip("203.0.113.10"), ip("203.0.113.78"), &c), INTL_RELAY);
+            assert_eq!(pick_relay(&relays(), Some(&g), ip("203.0.113.78"), ip("203.0.113.10"), &c), INTL_RELAY);
+        }
+    }
+
+    #[test]
+    fn geo_unknown_ip_falls_back_to_rotation() {
+        let g = RelayGeo::from_parts(
+            "geo",
+            "relay-cn.example.com:21117=CN,relay-global.example.com:21117=INTL",
+            "CN=203.0.113.10/16",
+            "",
+        )
+        .unwrap();
+        let c = AtomicUsize::new(0);
+        let picks: Vec<String> = (0..4)
+            .map(|_| pick_relay(&relays(), Some(&g), ip("203.0.113.10"), ip("8.8.8.8"), &c))
+            .collect();
+        assert_eq!(picks, vec![CN_RELAY, INTL_RELAY, CN_RELAY, INTL_RELAY]);
+    }
+
+    #[test]
+    fn geo_target_relay_down_falls_back_to_live_relay() {
+        let g = geo();
+        let c = AtomicUsize::new(0);
+        // INTL_RELAY dropped out of the live list by check_relay_servers
+        assert_eq!(pick_relay(&[CN_RELAY.to_owned()], Some(&g), ip("203.0.113.10"), ip("8.8.8.8"), &c), CN_RELAY);
     }
 }
