@@ -9,6 +9,11 @@
 //! - `RELAY_SELECT_MODE`: `rotation` (default, upstream behaviour) | `geo`
 //! - `RELAY_GEO_RELAYS`: `host:port=REGION,...` e.g. `relay-cn.example.com:21117=CN,relay-global.example.com:21117=INTL`
 //! - `RELAY_GEO_CIDRS`: `REGION=cidr,...` e.g. `CN=203.0.113.10/16,INTL=0.0.0.0/0`
+//! - `RELAY_GEO_CIDRS_FILE`: path to a CIDR list file (e.g. chnroute.txt), one CIDR per line,
+//!   `#` comments / blank lines skipped, bad lines warned and skipped. Bare lines get region
+//!   `RELAY_GEO_CIDRS_FILE_REGION` (default `CN`); `REGION=cidr` lines are also accepted.
+//!   Merged with `RELAY_GEO_CIDRS` into one longest-prefix table. Missing/empty file -> warn,
+//!   inline entries only (startup is never blocked).
 //! - `RELAY_GEO_CROSS`: region used when the two peers are in different regions (default `INTL`)
 //!
 //! Rules: same region -> that region's relay; different regions -> `RELAY_GEO_CROSS`
@@ -23,7 +28,12 @@ pub const ENV_MODE: &str = "RELAY_SELECT_MODE";
 pub const ENV_RELAYS: &str = "RELAY_GEO_RELAYS";
 pub const ENV_CIDRS: &str = "RELAY_GEO_CIDRS";
 pub const ENV_CROSS: &str = "RELAY_GEO_CROSS";
+pub const ENV_CIDRS_FILE: &str = "RELAY_GEO_CIDRS_FILE";
+pub const ENV_CIDRS_FILE_REGION: &str = "RELAY_GEO_CIDRS_FILE_REGION";
 const DEFAULT_CROSS: &str = "INTL";
+const DEFAULT_FILE_REGION: &str = "CN";
+/// above this many CIDRs the startup log prints counts instead of the full table
+const LOG_CIDRS_MAX: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
@@ -50,6 +60,57 @@ fn normalize_relay(s: &str) -> String {
     }
 }
 
+fn parse_region_cidr(item: &str) -> Option<(IpNetwork, String)> {
+    let (region, net) = item.split_once('=')?;
+    let region = region.trim().to_ascii_uppercase();
+    let net = net.trim().parse::<IpNetwork>().ok()?;
+    (!region.is_empty()).then_some((net, region))
+}
+
+/// Parse CIDR-list file content. Returns (entries, skipped_bad_lines).
+pub fn parse_cidrs_file(content: &str, default_region: &str) -> (Vec<(IpNetwork, String)>, usize) {
+    let mut out = Vec::new();
+    let mut bad = 0;
+    for (no, raw) in content.lines().enumerate() {
+        // allow trailing comments: "1.0.1.0/24 # foo"
+        let line = raw.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parsed = if line.contains('=') {
+            parse_region_cidr(line)
+        } else {
+            line.parse::<IpNetwork>().ok().map(|n| (n, default_region.to_owned()))
+        };
+        match parsed {
+            Some(x) => out.push(x),
+            None => {
+                bad += 1;
+                log::warn!("relay-select: {} line {}: ignoring bad entry {:?}", ENV_CIDRS_FILE, no + 1, line);
+            }
+        }
+    }
+    (out, bad)
+}
+
+fn load_cidrs_file(path: &str, default_region: &str) -> Vec<(IpNetwork, String)> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => {
+            let (v, bad) = parse_cidrs_file(&content, default_region);
+            if v.is_empty() {
+                log::warn!("relay-select: {}={:?} has no usable entries, using inline {} only", ENV_CIDRS_FILE, path, ENV_CIDRS);
+            } else {
+                log::info!("relay-select: loaded {} cidrs ({}) from {:?}, {} bad lines skipped", v.len(), default_region, path, bad);
+            }
+            v
+        }
+        Err(e) => {
+            log::warn!("relay-select: cannot read {}={:?}: {}, using inline {} only", ENV_CIDRS_FILE, path, e, ENV_CIDRS);
+            Vec::new()
+        }
+    }
+}
+
 fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -65,10 +126,29 @@ impl RelayGeo {
     /// enabled or the configuration is unusable (upstream rotation stays in effect).
     pub fn from_env() -> Option<Self> {
         let get = |k: &str| std::env::var(k).unwrap_or_default();
-        Self::from_parts(&get(ENV_MODE), &get(ENV_RELAYS), &get(ENV_CIDRS), &get(ENV_CROSS))
+        Self::from_parts_with_file(
+            &get(ENV_MODE),
+            &get(ENV_RELAYS),
+            &get(ENV_CIDRS),
+            &get(ENV_CROSS),
+            &get(ENV_CIDRS_FILE),
+            &get(ENV_CIDRS_FILE_REGION),
+        )
     }
 
+    #[cfg(test)]
     pub fn from_parts(mode: &str, relays: &str, cidrs: &str, cross: &str) -> Option<Self> {
+        Self::from_parts_with_file(mode, relays, cidrs, cross, "", "")
+    }
+
+    pub fn from_parts_with_file(
+        mode: &str,
+        relays: &str,
+        cidrs: &str,
+        cross: &str,
+        cidrs_file: &str,
+        file_region: &str,
+    ) -> Option<Self> {
         let mode = mode.trim().to_ascii_lowercase();
         if mode != "geo" {
             if !mode.is_empty() && mode != "rotation" {
@@ -95,15 +175,20 @@ impl RelayGeo {
             }
         }
         for item in cidrs.split(',').map(str::trim).filter(|x| !x.is_empty()) {
-            let parsed = item.split_once('=').and_then(|(region, net)| {
-                let region = region.trim().to_ascii_uppercase();
-                let net = net.trim().parse::<IpNetwork>().ok()?;
-                (!region.is_empty()).then_some((net, region))
-            });
-            match parsed {
+            match parse_region_cidr(item) {
                 Some(x) => geo.cidrs.push(x),
                 None => log::warn!("relay-select: ignoring bad {} item {:?}", ENV_CIDRS, item),
             }
+        }
+        let n_inline = geo.cidrs.len();
+        let cidrs_file = cidrs_file.trim();
+        if !cidrs_file.is_empty() {
+            let region = if file_region.trim().is_empty() {
+                DEFAULT_FILE_REGION.to_owned()
+            } else {
+                file_region.trim().to_ascii_uppercase()
+            };
+            geo.cidrs.extend(load_cidrs_file(cidrs_file, &region));
         }
         // stable sort keeps config order among equal prefixes
         geo.cidrs.sort_by(|a, b| b.0.prefix().cmp(&a.0.prefix()));
@@ -115,13 +200,25 @@ impl RelayGeo {
             );
             return None;
         }
+        let table = if geo.cidrs.len() <= LOG_CIDRS_MAX {
+            format!(
+                "{:?}",
+                geo.cidrs.iter().map(|(n, r)| format!("{}={}", r, n)).collect::<Vec<_>>()
+            )
+        } else {
+            let mut per: Vec<(String, usize)> = Vec::new();
+            for (_, r) in geo.cidrs.iter() {
+                match per.iter_mut().find(|(x, _)| x == r) {
+                    Some((_, c)) => *c += 1,
+                    None => per.push((r.clone(), 1)),
+                }
+            }
+            format!("{} entries (inline {}, file {}) per-region {:?}", geo.cidrs.len(), n_inline, geo.cidrs.len() - n_inline, per)
+        };
         log::info!(
-            "relay-select: mode=geo relays={:?} cidrs={:?} cross={}",
+            "relay-select: mode=geo relays={:?} cidrs={} cross={}",
             geo.relays,
-            geo.cidrs
-                .iter()
-                .map(|(n, r)| format!("{}={}", r, n))
-                .collect::<Vec<_>>(),
+            table,
             geo.cross
         );
         Some(geo)
@@ -259,6 +356,77 @@ mod tests {
     fn cross_region_configurable() {
         let g = RelayGeo::from_parts("geo", RELAYS, CIDRS, "cn").unwrap();
         assert_eq!(g.select(ip("10.0.0.1"), ip("8.8.8.8"), &alive(), 0).unwrap().relay, CN_RELAY);
+    }
+
+    fn tmpfile(name: &str, content: &str) -> String {
+        let p = std::env::temp_dir().join(format!("relay_geo_test_{}_{}", std::process::id(), name));
+        std::fs::write(&p, content).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    const CHNROUTE: &str = "# chnroute test\n\n1.0.1.0/24\n58.14.0.0/16  # sample cn range\n203.0.113.10/16\n   \n# 2001:db8::/32 commented\n240e::/20\n";
+
+    #[test]
+    fn cidrs_file_loads_and_skips_comments() {
+        let (v, bad) = parse_cidrs_file(CHNROUTE, "CN");
+        assert_eq!(bad, 0);
+        let nets: Vec<String> = v.iter().map(|(n, r)| format!("{}={}", r, n)).collect();
+        assert_eq!(nets, vec!["CN=1.0.1.0/24", "CN=58.14.0.0/16", "CN=203.0.113.10/16", "CN=240e::/20"]);
+    }
+
+    #[test]
+    fn cidrs_file_bad_lines_skipped() {
+        let (v, bad) = parse_cidrs_file("1.0.1.0/24\nnot-a-cidr\n300.1.1.1/8\n1.2.3.0/33\nINTL=8.8.8.0/24\n=1.1.1.0/24\n", "CN");
+        assert_eq!(bad, 4);
+        let nets: Vec<String> = v.iter().map(|(n, r)| format!("{}={}", r, n)).collect();
+        assert_eq!(nets, vec!["CN=1.0.1.0/24", "INTL=8.8.8.0/24"]);
+    }
+
+    #[test]
+    fn cidrs_file_merged_with_inline_longest_prefix() {
+        let f = tmpfile("merge", CHNROUTE);
+        let g = RelayGeo::from_parts_with_file("geo", RELAYS, "INTL=0.0.0.0/0,INTL=203.0.113.0/24", "INTL", &f, "").unwrap();
+        // file CN /16 beats inline INTL /0
+        assert_eq!(g.classify(ip("203.0.113.10")), Some("CN"));
+        assert_eq!(g.classify(ip("203.0.113.10")), Some("CN"));
+        // inline INTL /24 beats file CN /16
+        assert_eq!(g.classify(ip("203.0.113.10")), Some("INTL"));
+        // not in file -> inline catch-all
+        assert_eq!(g.classify(ip("198.51.100.31")), Some("INTL"));
+        // IPv6 file entry works; v6 without a v6 catch-all is unclassified
+        assert_eq!(g.classify(ip("240e:1::1")), Some("CN"));
+        assert_eq!(g.classify(ip("2001:db8::1")), None);
+        let s = g.select(ip("203.0.113.10"), ip("198.51.100.31"), &alive(), 0).unwrap();
+        assert_eq!(s.relay, INTL_RELAY);
+        assert_eq!(g.select(ip("203.0.113.10"), ip("203.0.113.10"), &alive(), 0).unwrap().relay, CN_RELAY);
+        std::fs::remove_file(f).ok();
+    }
+
+    #[test]
+    fn cidrs_file_region_override() {
+        let f = tmpfile("region", "8.8.8.0/24\n");
+        let g = RelayGeo::from_parts_with_file("geo", RELAYS, "CN=0.0.0.0/0", "", &f, "intl").unwrap();
+        assert_eq!(g.classify(ip("8.8.8.8")), Some("INTL"));
+        assert_eq!(g.classify(ip("9.9.9.9")), Some("CN"));
+        std::fs::remove_file(f).ok();
+    }
+
+    #[test]
+    fn cidrs_file_missing_or_empty_uses_inline_only() {
+        let g = RelayGeo::from_parts_with_file("geo", RELAYS, "INTL=0.0.0.0/0", "", "/nonexistent/chnroute.txt", "").unwrap();
+        assert_eq!(g.classify(ip("203.0.113.10")), Some("INTL"));
+        let f = tmpfile("empty", "# only comments\n\n");
+        let g = RelayGeo::from_parts_with_file("geo", RELAYS, "INTL=0.0.0.0/0", "", &f, "").unwrap();
+        assert_eq!(g.classify(ip("203.0.113.10")), Some("INTL"));
+        // file only (no inline) is a valid config
+        let f2 = tmpfile("only", CHNROUTE);
+        let g = RelayGeo::from_parts_with_file("geo", RELAYS, "", "", &f2, "").unwrap();
+        assert_eq!(g.classify(ip("1.0.1.9")), Some("CN"));
+        assert_eq!(g.classify(ip("8.8.8.8")), None);
+        // nothing usable anywhere -> geo disabled (rotation)
+        assert!(RelayGeo::from_parts_with_file("geo", RELAYS, "", "", &f, "").is_none());
+        std::fs::remove_file(f).ok();
+        std::fs::remove_file(f2).ok();
     }
 
     #[test]
